@@ -1101,9 +1101,8 @@ if CHAT_RESPONSE_MAX_TOOL_CALL_ITERATIONS == -1:
 
 
 # WARNING: Experimental. Only enable if your upstream Responses API endpoint
-# supports stateful sessions (i.e. server-side response storage with
-# previous_response_id anchoring). Most proxies and third-party endpoints
-# are stateless and will break if this is enabled.
+# supports server-side response storage and previous_response_id. Saved chats
+# and native tool continuations can reuse provider context when enabled.
 ENABLE_RESPONSES_API_STATEFUL = os.getenv('ENABLE_RESPONSES_API_STATEFUL', 'False').lower() == 'true'
 
 

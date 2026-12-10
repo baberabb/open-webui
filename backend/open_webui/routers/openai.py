@@ -28,6 +28,7 @@ from open_webui.env import (
     BYPASS_MODEL_ACCESS_CONTROL,
     ENABLE_FORWARD_USER_INFO_HEADERS,
     ENABLE_OPENAI_API_PASSTHROUGH,
+    ENABLE_RESPONSES_API_STATEFUL,
     MODELS_CACHE_TTL,
     REDIS_KEY_PREFIX,
 )
@@ -51,6 +52,7 @@ from open_webui.utils.payload import (
     apply_system_prompt_to_body,
 )
 from open_webui.utils.response import convert_responses_usage_to_chat_completions, get_responses_finish_reason
+from open_webui.utils.responses_state import digest, get_chat_state
 from open_webui.utils.session_pool import (
     cleanup_response,
     get_client_timeout,
@@ -1541,10 +1543,13 @@ async def generate_chat_completion(
             'role': user.role,
         }
 
-    # Check if model is a reasoning model that needs special handling
-    if is_openai_new_model(payload['model']):
+    is_responses = api_config.get('api_type') == 'responses'
+    stateful_responses = ENABLE_RESPONSES_API_STATEFUL and is_responses
+
+    # Responses uses instructions, rather than the Chat Completions system-role mapping.
+    if not stateful_responses and is_openai_new_model(payload['model']):
         payload = openai_reasoning_model_handler(payload)
-    elif 'api.openai.com' not in url:
+    elif not stateful_responses and 'api.openai.com' not in url:
         # Remove "max_completion_tokens" from the payload for backward compatibility
         if 'max_completion_tokens' in payload:
             payload['max_tokens'] = payload['max_completion_tokens']
@@ -1562,7 +1567,7 @@ async def generate_chat_completion(
 
     headers, cookies = await get_headers_and_cookies(request, url, key, api_config, metadata, user=user)
 
-    is_responses = api_config.get('api_type') == 'responses'
+    messages = payload.get('messages', [])
 
     # Explicit continuation keeps llama.cpp from echoing the prefill in streamed replies.
     if (
@@ -1596,11 +1601,16 @@ async def generate_chat_completion(
                 request_url = f'{url.rstrip("/")}/chat/completions'
         else:
             api_version = api_config.get('api_version', '2023-03-15-preview')
+            stateful_params = (
+                {key: payload[key] for key in ('store', 'previous_response_id') if key in payload}
+                if stateful_responses
+                else {}
+            )
             request_url, payload = convert_to_azure_payload(url, payload, api_version)
             headers['api-version'] = api_version
 
             if is_responses:
-                payload = convert_to_responses_payload(payload)
+                payload = convert_to_responses_payload({**payload, **stateful_params})
                 request_url = f'{request_url}/responses?api-version={api_version}'
             else:
                 request_url = f'{request_url}/chat/completions?api-version={api_version}'
@@ -1630,7 +1640,29 @@ async def generate_chat_completion(
     if not is_streaming_request:
         payload.pop('stream_options', None)
 
-    payload = JSONCodec.dumps(payload)
+    chat_state = get_chat_state(request, metadata.get('message_id')) if metadata and not metadata.get('task') else None
+    route = None
+    continuation = None
+    if stateful_responses and payload.get('store') is not False:
+        route = digest([request_url, form_data['model'], requested_model, idx, key, api_config.get('auth_type')])
+        if chat_state:
+            payload.setdefault('store', True)
+            prefix, chat_state.prefix = chat_state.prefix, None
+            if prefix and not payload.get('previous_response_id'):
+                response_id = chat_state.previous_response_id(route)
+                prefix_digest, count = prefix
+                conversation = [message for message in messages if message.get('role') != 'system']
+                if (
+                    response_id
+                    and len(conversation) > count
+                    and conversation[count].get('role') == 'user'
+                    and digest(conversation[:count]) == prefix_digest
+                ):
+                    continuation = {
+                        **payload,
+                        'previous_response_id': response_id,
+                        'input': convert_to_responses_payload({'messages': conversation[count:]})['input'],
+                    }
 
     r = None
     streaming = False
@@ -1639,15 +1671,23 @@ async def generate_chat_completion(
     try:
         session = session or await get_session()
 
-        r = await session.request(
-            method='POST',
-            url=request_url,
-            data=payload,
-            headers=headers,
-            cookies=cookies,
-            ssl=AIOHTTP_CLIENT_SESSION_SSL,
-            timeout=get_client_timeout(stream=is_streaming_request),
-        )
+        async def send(body):
+            return await session.request(
+                method='POST',
+                url=request_url,
+                data=JSONCodec.dumps(body),
+                headers=headers,
+                cookies=cookies,
+                ssl=AIOHTTP_CLIENT_SESSION_SSL,
+                timeout=get_client_timeout(stream=is_streaming_request),
+            )
+
+        r = await send(continuation or payload)
+        if continuation and r.status in (400, 404):
+            error = (await r.text()).lower()
+            if 'previous_response' in error or 'previous response' in error:
+                await cleanup_response(r)
+                r = await send(payload)
 
         # Check if response is SSE
         if 'text/event-stream' in r.headers.get('Content-Type', ''):
@@ -1693,11 +1733,13 @@ async def generate_chat_completion(
                     )
 
             streaming = True
-            return StreamingResponse(
+            stream_response = StreamingResponse(
                 stream_wrapper(r, relay),
                 status_code=r.status,
                 headers=_clean_proxy_headers(r.headers),
             )
+            stream_response.responses_context = (route, payload.get('instructions'))
+            return stream_response
         else:
             try:
                 response = await r.json(loads=JSONCodec.loads)
@@ -1724,6 +1766,14 @@ async def generate_chat_completion(
 
             # Convert Responses API result to simple format
             if is_responses and isinstance(response, dict):
+                if (
+                    route
+                    and chat_state
+                    and isinstance(response.get('id'), str)
+                    and response.get('status') == 'completed'
+                    and not any(item.get('type') == 'function_call' for item in response.get('output') or [])
+                ):
+                    chat_state.non_streaming_response = (response['id'], route)
                 response = convert_responses_result(response)
 
             return response

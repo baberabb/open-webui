@@ -202,11 +202,13 @@ async def generate_chat_completion(
             # Upstream errors come back as a response object.
             if not isinstance(response, StreamingResponse):
                 return response
-            return StreamingResponse(
+            arena_response = StreamingResponse(
                 stream_wrapper(response.body_iterator),
                 media_type='text/event-stream',
                 background=response.background,
             )
+            arena_response.responses_context = getattr(response, 'responses_context', (None, None))
+            return arena_response
         else:
             response = await generate_chat_completion(
                 request,

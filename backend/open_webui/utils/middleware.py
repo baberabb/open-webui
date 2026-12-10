@@ -44,6 +44,7 @@ from open_webui.env import (
     ENABLE_TOOL_SERVERS,
     GLOBAL_LOG_LEVEL,
     RAG_SYSTEM_CONTEXT,
+    WEBUI_SECRET_KEY,
 )
 from open_webui.events import EVENTS, build_event, publish_event
 from open_webui.models.access_grants import AccessGrants
@@ -147,6 +148,7 @@ from open_webui.utils.response import (
     normalize_usage,
     update_usage_snapshot,
 )
+from open_webui.utils.responses_state import ResponsesChatState, append_history, digest, get_chat_state
 from open_webui.utils.sanitize import sanitize_code
 from open_webui.utils.skills import (
     apply_skills_create_prompt,
@@ -243,6 +245,14 @@ def normalize_messages_for_model(form_data: dict) -> dict:
     form_data['messages'] = strip_empty_content_blocks(form_data.get('messages', []))
     form_data['messages'] = merge_system_messages(form_data.get('messages', []))
     return form_data
+
+
+def completed_response_meta(request, message_id, output, response=None):
+    meta = {'response_ended_at': time.time()}
+    state = get_chat_state(request, message_id)
+    if state:
+        meta['responses_state'] = state.completed_turn(response, message_id, output)
+    return meta
 
 
 async def publish_chat_finished_event(
@@ -1872,7 +1882,7 @@ async def convert_url_images_to_base64(form_data, user=None):
     return form_data
 
 
-MESSAGE_REPLAY_KEYS = ('id', 'role', 'content', 'output', 'files', 'contextSummary', 'usage', 'model', 'meta')
+MESSAGE_REPLAY_KEYS = ('id', 'role', 'content', 'output', 'files', 'contextSummary', 'usage', 'model', 'meta', 'done')
 
 
 async def load_messages_from_db(chat_id: str, message_id: str) -> Optional[list[dict]]:
@@ -1997,7 +2007,7 @@ def process_messages_with_output(
                 continue
 
         clean_message = dict(message)
-        for key in ('id', 'output', 'model', 'contextSummary', 'context_summary', 'usage', 'meta'):
+        for key in ('id', 'output', 'model', 'contextSummary', 'context_summary', 'usage', 'meta', 'done'):
             clean_message.pop(key, None)
         processed.append(clean_message)
         processed.extend(speech)
@@ -2081,6 +2091,7 @@ async def process_chat_payload(request, form_data, user, metadata, model):
     chat_id = metadata.get('chat_id')
     user_message_id = metadata.get('user_message_id')
     pending_assistant_message = None
+    responses_chat_state = None
     chat = await Chats.get_chat_by_id(chat_id) if is_saved_chat_id(chat_id) else None
     is_note_chat = bool(chat and (chat.meta or {}).get('internal') is True and (chat.meta or {}).get('type') == 'note')
     use_builtin_tools = is_note_chat or (
@@ -2095,6 +2106,29 @@ async def process_chat_payload(request, form_data, user, metadata, model):
     if is_saved_chat_id(chat_id) and user_message_id:
         db_messages = await load_messages_from_db(chat_id, user_message_id)
         if db_messages:
+            if (
+                ENABLE_RESPONSES_API_STATEFUL
+                and WEBUI_SECRET_KEY
+                and chat
+                and chat.user_id == user.id
+                and metadata.get('message_id')
+                and not metadata.get('assistant_message_id')
+                and not metadata.get('regeneration_message_id')
+                and not regeneration_prompt
+                and db_messages[-1].get('role') == 'user'
+            ):
+                previous_history = ''
+                for message in db_messages[:-1]:
+                    previous_history = append_history(previous_history, message)
+                previous = db_messages[-2] if len(db_messages) > 1 else {}
+                anchor = (previous.get('meta') or {}).get('responses_state')
+                responses_chat_state = ResponsesChatState(
+                    user_id=user.id,
+                    chat_id=chat_id,
+                    history=append_history(previous_history, db_messages[-1]),
+                    previous_history=previous_history,
+                    anchor=anchor if isinstance(anchor, dict) and previous.get('done') is True else None,
+                )
             # Continue: frontend sends assistant_message_id when continuing
             # an existing response. Load its content so the LLM sees prior output.
             assistant_message_id = metadata.get('assistant_message_id')
@@ -2251,6 +2285,12 @@ async def process_chat_payload(request, form_data, user, metadata, model):
             pass
 
     form_data = await convert_url_images_to_base64(form_data, user=user)
+
+    if responses_chat_state and responses_chat_state.anchor:
+        messages = [message for message in form_data['messages'] if message.get('role') != 'system']
+        if messages and messages[-1].get('role') == 'user':
+            prefix = strip_empty_content_blocks(copy.deepcopy(messages[:-1]))
+            responses_chat_state.prefix = digest(prefix), len(prefix)
 
     event_caller = await get_event_call(metadata)
 
@@ -3020,6 +3060,12 @@ async def process_chat_payload(request, form_data, user, metadata, model):
             convert_output_to_messages(initial_output, raw=True, reasoning_format=get_reasoning_format(model))
         )
     metadata['initial_output'] = initial_output
+    if responses_chat_state:
+        if context_summary:
+            responses_chat_state.prefix = None
+        if not hasattr(request.state, 'responses_chat_states'):
+            request.state.responses_chat_states = {}
+        request.state.responses_chat_states[metadata['message_id']] = responses_chat_state
 
     return form_data, metadata, events, False
 
@@ -4203,12 +4249,18 @@ async def non_streaming_chat_response_handler(response, ctx):
                     finish_reason = choices[0].get('finish_reason') if choices else None
 
                     if save_to_chat:
+                        state = get_chat_state(request, metadata['message_id'])
                         await Chats.upsert_message_to_chat_by_id_and_message_id(
                             metadata['chat_id'],
                             metadata['message_id'],
                             {
                                 'done': True,
-                                'meta': {'response_ended_at': time.time()},
+                                'meta': completed_response_meta(
+                                    request,
+                                    metadata['message_id'],
+                                    response_output,
+                                    state.non_streaming_response if state else None,
+                                ),
                                 'role': 'assistant',
                                 'output': response_output,
                                 **({'usage': usage} if usage else {}),
@@ -4649,6 +4701,9 @@ async def streaming_chat_response_handler(response, ctx):
             usage = normalize_usage((message or {}).get('usage') or {}) if existing_output else None
             finish_reason = None
             last_response_id = None
+            last_response_route = None
+            last_response_instructions = None
+            last_response_call_ids = set()
 
             def is_message_continuation() -> bool:
                 return bool(
@@ -4793,10 +4848,18 @@ async def streaming_chat_response_handler(response, ctx):
                     nonlocal output
                     nonlocal prior_output
                     nonlocal last_response_id
+                    nonlocal last_response_route
+                    nonlocal last_response_instructions
+                    nonlocal last_response_call_ids
                     nonlocal stream_size
 
                     response_tool_calls = []
                     finish_reason = None
+                    last_response_id = None
+                    last_response_route, last_response_instructions = getattr(
+                        response, 'responses_context', (None, None)
+                    )
+                    last_response_call_ids = set()
                     prior_usage = usage
                     current_usage = {}
                     form_data['model'] = current_form_data['model']
@@ -5025,8 +5088,18 @@ async def streaming_chat_response_handler(response, ctx):
                                     if response_metadata:
                                         if ENABLE_RESPONSES_API_STATEFUL:
                                             response_id = response_metadata.pop('response_id', None)
-                                            if response_id:
+                                            if (
+                                                last_response_route
+                                                and isinstance(response_id, str)
+                                                and response_data_type == 'response.completed'
+                                                and finish_reason == 'completed'
+                                            ):
                                                 last_response_id = response_id
+                                                last_response_call_ids = {
+                                                    item.get('call_id')
+                                                    for item in output
+                                                    if item.get('type') == 'function_call'
+                                                }
 
                                         # Normalize and capture usage for DB persistence
                                         if response_metadata.get('usage'):
@@ -6110,13 +6183,22 @@ async def streaming_chat_response_handler(response, ctx):
                             'metadata': metadata,
                         }
 
-                        if ENABLE_RESPONSES_API_STATEFUL and last_response_id:
-                            system_message = get_system_message(form_data['messages'])
-                            new_form_data['messages'] = (
-                                [system_message] if system_message else []
-                            ) + convert_output_to_messages(
+                        if (
+                            last_response_id
+                            and last_response_call_ids
+                            and last_response_call_ids == {result.get('tool_call_id') for result in results}
+                        ):
+                            round_messages = convert_output_to_messages(
                                 strip_tool_images(output, model), raw=True, reasoning_format=get_reasoning_format(model)
                             )
+                            system_messages = (
+                                [{'role': 'system', 'content': last_response_instructions}]
+                                if last_response_instructions
+                                else []
+                            )
+                            new_form_data['messages'] = system_messages + [
+                                message for message in round_messages if message.get('role') == 'tool'
+                            ]
                             new_form_data['previous_response_id'] = last_response_id
                         else:
                             tool_messages = convert_output_to_messages(
@@ -6521,7 +6603,14 @@ async def streaming_chat_response_handler(response, ctx):
                         metadata['message_id'],
                         {
                             'done': True,
-                            'meta': {'response_ended_at': time.time()},
+                            'meta': completed_response_meta(
+                                request,
+                                metadata['message_id'],
+                                current_output,
+                                (last_response_id, last_response_route)
+                                if last_response_id and finish_reason == 'completed' and not last_response_call_ids
+                                else None,
+                            ),
                             'output': current_output,
                             **({'usage': usage} if usage else {}),
                         },
